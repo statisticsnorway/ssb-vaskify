@@ -50,5 +50,23 @@ det.accumulation_error(y_var="turnover", time_var="time_period", output_format="
 Hidiroglou-Berthelot (HB) method is a popular tool for detecting outliers in data in establishment surveys. It is a data driven approach to determine the parameters for edits. [Winkler et. al. ](http://www.asasrms.org/Proceedings/y2023/files/HB_JSM_2023.pdf) provide a nice summary evaluating the method.
 
 ```python
-det.hb(y_var="turnover", time_var="time_period")
+from vaskify import hb_auto
+
+hb_auto(dt, id_nr="id_company", y_var="turnover", time_var="time_period")
 ```
+
+If you have one dataframe per period, give them as a dict with the period as key (or a list, if each dataframe has the time variable):
+
+```python
+hb_auto({"2020": dt_2020, "2021": dt_2021}, id_nr="id_company", y_var="turnover", time_var="time_period")
+```
+
+Plain Python data also works, either as a dict of columns or a list of rows as dicts.
+
+For data in wide format, give the two columns to compare (previous period first) and set `long=False`:
+
+```python
+hb_auto(dt_wide, id_nr="id_company", y_var=["turnover_2020", "turnover_2021"], long=False)
+```
+
+The older `det.hb(...)` function still works and gives the same results.
