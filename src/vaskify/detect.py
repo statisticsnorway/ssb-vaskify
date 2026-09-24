@@ -1,20 +1,131 @@
-# %% [markdown]
-# # Functions for controlling data to identify possible errors
+# Functions for controlling data to identify possible errors
 # To do:
 #
 # - Impute for accumulative error
 # - Documentation
 
-# %%
 import logging
 import re
+from collections.abc import Iterable
+from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
 
-# %%
+DataFrameType = Literal["pandas", "polars", "pyspark"]
+
+_DATAFRAME_NAMES: dict[str, str] = {
+    "pandas": "Pandas",
+    "polars": "Polars",
+    "pyspark": "PySpark",
+}
+
+
+def _detect_dataframe_type(data: object) -> DataFrameType | None:
+    """Identify the dataframe library without importing Polars or PySpark."""
+    if isinstance(data, pd.DataFrame):
+        return "pandas"
+    module = type(data).__module__
+    name = type(data).__name__
+    if module.startswith("polars") and name in {"DataFrame", "LazyFrame"}:
+        return "polars"
+    if module.startswith("pyspark.sql") and name == "DataFrame":
+        return "pyspark"
+    return None
+
+
+def dataframe_supported(
+    data: object,
+    supported_types: Iterable[str] = ("pandas",),
+) -> DataFrameType:
+    """Check that the data is a dataframe type supported by the calling function.
+
+    Args:
+        data: The data to check.
+        supported_types: Dataframe types the calling function accepts. Valid values are 'pandas', 'polars' and 'pyspark'. Default is ('pandas',).
+
+    Returns:
+        The detected dataframe type: 'pandas', 'polars' or 'pyspark'.
+
+    Raises:
+        ValueError: If supported_types contains an unknown type, or if the data is not one of the supported dataframe types.
+    """
+    supported = tuple(supported_types)
+    unknown = [t for t in supported if t not in _DATAFRAME_NAMES]
+    if unknown:
+        mes = (
+            f"Unknown type in supported_types: {', '.join(unknown)}. "
+            f"Valid values are: {', '.join(_DATAFRAME_NAMES)}."
+        )
+        raise ValueError(mes)
+
+    supported_names = ", ".join(_DATAFRAME_NAMES[t] for t in supported)
+    detected = _detect_dataframe_type(data)
+    if detected is None:
+        mes = (
+            f"The data must be a dataframe ({supported_names}), "
+            f"but is of type '{type(data).__name__}'."
+        )
+        raise ValueError(mes)
+
+    if detected not in supported:
+        mes = (
+            f"The data is a {_DATAFRAME_NAMES[detected]} dataframe, "
+            f"but this function only supports: {supported_names}."
+        )
+        if "pandas" in supported:
+            mes += " Convert to Pandas first, with df.to_pandas() for Polars or df.toPandas() for PySpark."
+        raise ValueError(mes)
+
+    return detected
+
+
+def _to_pandas(data: object, time_var: str | None = None) -> pd.DataFrame:
+    """Combine hb_auto input into one Pandas dataframe; dict keys fill a missing time_var."""
+    if isinstance(data, pd.DataFrame):
+        return data
+    if _detect_dataframe_type(data) is not None:
+        dataframe_supported(data)
+
+    if isinstance(data, Mapping):
+        if data and all(_detect_dataframe_type(v) is not None for v in data.values()):
+            parts = []
+            for key, part in data.items():
+                dataframe_supported(part)
+                if time_var and time_var not in part.columns:
+                    part = part.assign(**{time_var: str(key)})
+                parts.append(part)
+            return pd.concat(parts, ignore_index=True)
+        return pd.DataFrame(data)
+
+    if isinstance(data, Sequence) and not isinstance(data, str) and data:
+        if all(_detect_dataframe_type(v) is not None for v in data):
+            for part in data:
+                dataframe_supported(part)
+            return pd.concat(data, ignore_index=True)
+        if all(isinstance(v, Mapping) for v in data):
+            return pd.DataFrame(list(data))
+
+    mes = (
+        "data must be a Pandas dataframe, a list or dict of Pandas dataframes, "
+        "a dict of columns (e.g. {'id': [...], 'turnover': [...]}) or a list of rows as dicts, "
+        f"but is of type '{type(data).__name__}'."
+    )
+    raise ValueError(mes)
+
+
+# ---------------------------------------------------------------------------
+# Statistical methods
+# ---------------------------------------------------------------------------
+
+
 class Detect:
     """Class for data editing."""
 
@@ -483,6 +594,7 @@ class Detect:
 
         return output
 
+    # Legacy HB: do not change behaviour, existing scripts depend on it.
     @staticmethod
     def _calculate_hb(
         y1: pd.Series,
@@ -492,39 +604,8 @@ class Detect:
         pc: float,
         percentiles: tuple[float, float],
     ) -> pd.DataFrame:
-        """Calculate HB method."""
-        rat = y1 / y2
-        med_ratio = rat.median()
-        s_ratio = np.where(
-            rat >= med_ratio,
-            rat / med_ratio - 1,
-            1 - med_ratio / rat,
-        )
-
-        max_y = pd.concat([y1, y2], axis=1).max(axis=1)
-        e_ratio = s_ratio * max_y**pu
-
-        e_ratio_q = e_ratio.quantile([percentiles[0], 0.5, percentiles[1]]).to_numpy()
-        q1, q2, q3 = e_ratio_q
-
-        if q2 != 0:
-            ell = q2 - pc * max(q2 - q1, abs(q2 * pa))
-            eul = q2 + pc * max(q3 - q2, abs(q2 * pa))
-        else:
-            ell = q2 - pc * max(q2 - q1, pa)
-            eul = q2 + pc * max(q3 - q2, pa)
-
-        lower_limit = med_ratio * max_y**pu / (max_y**pu - ell)
-        upper_limit = med_ratio * (max_y**pu + eul) / max_y**pu
-
-        return pd.DataFrame(
-            {
-                "lower_limit": lower_limit,
-                "upper_limit": upper_limit,
-                "ratio": rat,
-                "median_ratio": med_ratio,
-            },
-        )
+        """Calculate HB method. Kept for backwards compatibility, see calculate_hb_limits."""
+        return calculate_hb_limits(y1, y2, pu, pa, pc, percentiles)
 
     def _fix_output_format(self, output_format: str, wide: bool) -> str:
 
@@ -541,6 +622,7 @@ class Detect:
 
         return output_format
 
+    # Legacy HB: do not change behaviour, existing scripts depend on it.
     def hb(
         self,
         y_var: str | list[str],
@@ -558,9 +640,10 @@ class Detect:
         """Outlier detection using the Hidiroglou-Berthelot (HB) method.
 
         Detects possible outliers of a variable in period t by comparing it with values from period t-1.
+        Kept for backwards compatibility. New code should use hb_auto.
 
         Args:
-            y_var: String for the name of the variable of interest to check.
+            y_var: String for the name of the variable of interest to check (long format), or a list of two column names (wide format).
             time_var: String variable for indicating the time period. This should be in a ISO 8601 standard format for example: 'YYYY', 'YYYY-MM', 'YYYY-MM-DD' or a SSB standard like 'YYYY-Qq'. Set to None for wide-format data.
             time_periods: List of strings for the two time periods to compare. Default None, in which case it is assumed that the time variable contains exactly two time preiods.
             strata_var: String variable for stratification. Default is blank ("").
@@ -645,6 +728,7 @@ class Detect:
 
         return data
 
+    # Legacy HB: do not change behaviour, existing scripts depend on it.
     def _hb_long(
         self,
         y_var: str,
@@ -717,6 +801,7 @@ class Detect:
 
         return output
 
+    # Legacy HB: do not change behaviour, existing scripts depend on it.
     def _hb_wide(
         self,
         y_var: list[str],
@@ -755,6 +840,7 @@ class Detect:
             flag,
         )
 
+    # Legacy HB: do not change behaviour, existing scripts depend on it.
     def _hb_calculate_and_flag(
         self,
         data: pd.DataFrame,
@@ -812,6 +898,83 @@ class Detect:
         )
 
         return valid_rows
+
+    def _hb_helper(
+        self,
+        y_var: str | list[str],
+        time_var: str | None,
+        long: bool,
+        time_periods: list[str] | None,
+    ) -> None:
+        """Validate hb_auto input so problems raise before the legacy hb code only logs them."""
+        dataframe_supported(self.data)
+
+        if long:
+            if not isinstance(y_var, str):
+                mes = (
+                    "When long=True, y_var must be a single column name, e.g. y_var='turnover'. "
+                    "For wide data, use long=False and give two column names in y_var."
+                )
+                raise ValueError(mes)
+            if not time_var:
+                mes = (
+                    "When long=True, time_var must be given, e.g. time_var='time_period'. "
+                    "For wide data, use long=False."
+                )
+                raise ValueError(mes)
+            self._check_data(self.data, y_var=y_var, time_var=time_var)
+
+            data = self.data
+            if time_periods:
+                if len(time_periods) != 2:
+                    mes = (
+                        f"time_periods must contain exactly two periods, but contains {len(time_periods)}. "
+                        "For example time_periods=['2020', '2021']."
+                    )
+                    raise ValueError(mes)
+                data = data.loc[data[time_var].isin(time_periods), :]
+
+            time_levels = sorted(str(t) for t in data[time_var].unique())
+            if len(time_levels) != 2:
+                mes = (
+                    f"The HB method compares two periods, but {time_var} has {len(time_levels)} "
+                    f"distinct values: {', '.join(time_levels)}. Use time_periods to choose two periods."
+                )
+                raise ValueError(mes)
+
+            n_periods_positive = (
+                data.loc[data[y_var] > 0].groupby(self.id_nr)[time_var].nunique()
+            )
+            has_valid_rows = bool((n_periods_positive == 2).any())
+            columns_text = f"{y_var} for both periods"
+        else:
+            if isinstance(y_var, str) or len(y_var) != 2:
+                mes = (
+                    "When long=False, y_var must be a list of exactly two column names, "
+                    "e.g. y_var=['turnover_2020', 'turnover_2021']."
+                )
+                raise ValueError(mes)
+            if time_var is not None:
+                mes = "When long=False, time_var should not be given. For long data, use long=True."
+                raise ValueError(mes)
+            if time_periods:
+                self.logger.warning(
+                    "time_periods is only used for long data and is ignored.",
+                )
+            for v in y_var:
+                self._check_data(self.data, y_var=v)
+
+            has_valid_rows = bool(
+                ((self.data[y_var[0]] > 0) & (self.data[y_var[1]] > 0)).any(),
+            )
+            columns_text = f"both {y_var[0]} and {y_var[1]}"
+
+        if not has_valid_rows:
+            mes = (
+                f"No units have values greater than 0 in {columns_text}. "
+                "The HB method needs positive values in both periods."
+            )
+            raise ValueError(mes)
 
     def quartile_error(
         self,
@@ -981,3 +1144,123 @@ class Detect:
                     y_var[1]
                 ].transform("sum")
         return dt
+
+
+def calculate_hb_limits(
+    y1: pd.Series,
+    y2: pd.Series,
+    pu: float,
+    pa: float,
+    pc: float,
+    percentiles: tuple[float, float],
+) -> pd.DataFrame:
+    """Calculate the Hidiroglou-Berthelot acceptance limits for the ratio y1 / y2.
+
+    Args:
+        y1: Values in the current period.
+        y2: Values in the previous period.
+        pu: Parameter that adjusts for different level of the variables.
+        pa: Parameter that adjusts for small differences between the median and the 1st or 3rd quartile.
+        pc: Parameter that controls the width of the confidence interval.
+        percentiles: Lower and upper percentiles used for the quartiles.
+
+    Returns:
+        Dataframe with the columns 'lower_limit', 'upper_limit', 'ratio' and 'median_ratio', indexed like y1.
+    """
+    rat = y1 / y2
+    med_ratio = rat.median()
+    s_ratio = np.where(
+        rat >= med_ratio,
+        rat / med_ratio - 1,
+        1 - med_ratio / rat,
+    )
+
+    max_y = pd.concat([y1, y2], axis=1).max(axis=1)
+    e_ratio = s_ratio * max_y**pu
+
+    q1, q2, q3 = e_ratio.quantile([percentiles[0], 0.5, percentiles[1]]).to_numpy()
+
+    if q2 != 0:
+        ell = q2 - pc * max(q2 - q1, abs(q2 * pa))
+        eul = q2 + pc * max(q3 - q2, abs(q2 * pa))
+    else:
+        ell = q2 - pc * max(q2 - q1, pa)
+        eul = q2 + pc * max(q3 - q2, pa)
+
+    lower_limit = med_ratio * max_y**pu / (max_y**pu - ell)
+    upper_limit = med_ratio * (max_y**pu + eul) / max_y**pu
+
+    return pd.DataFrame(
+        {
+            "lower_limit": lower_limit,
+            "upper_limit": upper_limit,
+            "ratio": rat,
+            "median_ratio": med_ratio,
+        },
+    )
+
+
+def hb_auto(
+    data: pd.DataFrame | Sequence[Any] | Mapping[Any, Any],
+    id_nr: str,
+    y_var: str | list[str],
+    time_var: str | None = None,
+    *,
+    long: bool = True,
+    time_periods: list[str] | None = None,
+    strata_var: str = "",
+    pu: float = 0.5,
+    pa: float = 0.05,
+    pc: float = 20,
+    percentiles: tuple[float, float] = (0.25, 0.75),
+    flag: str = "flag_hb",
+    output_format: str = "wide",
+    output_scope: str = "all",
+    logger_level: str = "warning",
+) -> pd.DataFrame:
+    """Outlier detection using the Hidiroglou-Berthelot (HB) method for long or wide data.
+
+    Detects possible outliers of a variable in period t by comparing it with values from period t-1.
+    Gives the same result as Detect.hb, but invalid input raises a ValueError explaining what to change.
+
+    Examples:
+        One long dataframe: hb_auto(df, "id_company", "turnover", "time_period")
+        One dataframe per period: hb_auto({"2020": df_2020, "2021": df_2021}, "id_company", "turnover", "time_period")
+        Raw columns: hb_auto({"id_company": [...], "time_period": [...], "turnover": [...]}, "id_company", "turnover", "time_period")
+        Wide data: hb_auto(df, "id_company", ["turnover_2020", "turnover_2021"], long=False)
+
+    Args:
+        data: A Pandas dataframe; a list or dict of Pandas dataframes that are combined into one (dict keys are used as time_var when a part has no time_var column); a dict of columns; or a list of rows as dicts.
+        id_nr: Name of the variable that identifies units.
+        y_var: Long format: name of the variable to check. Wide format: list with the two column names to compare, previous period first.
+        time_var: Long format: name of the time variable, in a ISO 8601 format like 'YYYY', 'YYYY-MM', 'YYYY-MM-DD' or a SSB standard like 'YYYY-Qq'. Wide format: leave as None.
+        long: True (default) if the data is in long format, False if it is in wide format.
+        time_periods: Long format only. List of the two time periods to compare. Default None, in which case the time variable must contain exactly two time periods.
+        strata_var: String variable for stratification. Default is blank ("").
+        pu: Parameter that adjusts for different level of the variables. Default value 0.5.
+        pa: Parameter that adjusts for small differences between the median and the 1st or 3rd quartile. Default value 0.05.
+        pc: Parameter that controls the width of the confidence interval. Default value 20.
+        percentiles: Tuple for percentile values to use. Default (0.25, 0.75).
+        flag: String variable name to use to indicate outliers.
+        output_format: Data format to return: 'wide' (default), 'long' or 'infer' (same as the input). Wide input always returns wide format.
+        output_scope: Which units to return, either all ('all') or just the outliers ('outliers').
+        logger_level: Detail level for information output. Choose between 'debug','info','warning','error' and 'critical'.
+
+    Returns:
+        Dataframe with flags or with identified units depending on output_scope.
+    """
+    detector = Detect(_to_pandas(data, time_var), id_nr=id_nr, logger_level=logger_level)
+    detector._hb_helper(y_var, time_var, long, time_periods)  # noqa: SLF001
+    return detector.hb(
+        y_var=y_var,
+        time_var=time_var,
+        time_periods=time_periods,
+        strata_var=strata_var,
+        pu=pu,
+        pa=pa,
+        pc=pc,
+        percentiles=percentiles,
+        flag=flag,
+        output_format=output_format,
+        output_scope=output_scope,
+    )
